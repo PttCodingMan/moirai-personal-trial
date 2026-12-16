@@ -3,9 +3,11 @@
   Updates the branch when it falls behind, but only the PR at the front: $BASE takes one at a time,
   so updating them all would retest every PR that doesn't get in.
   With GitHub's merge queue on $BASE, it puts the PR in the queue once green and leaves the updating to the queue.
-  --wait-red: while $BASE is red, wait for the fix instead of ending with 3 or 9
+  --wait-red: while $BASE is red, wait for the fix instead of ending with 9. It ends with 3 only when this PR
+  turned $BASE red and no open PR claims the fix
 Exit codes: 0 ready to try  1 PR closed  2 PR red while $BASE is green  3 this PR turned $BASE red  4 timed out
-            5 conflict  8 wait.py failed (GitHub unreachable, for example), so the PR's state is unknown
+            5 conflict  6 ready, but you can't write to the repo, so a maintainer merges it
+            7 CI waits for a person to approve its run  8 wait.py failed (GitHub unreachable, for example), so the PR's state is unknown
             9 red, but $BASE was red before this PR
 """
 import json
@@ -37,8 +39,20 @@ def latest_result(runs):
     return next(((kind, run) for run in runs if (kind := moirai.run_kind(run))), ("none", None))
 
 
-def queue_turn(nodes, pr, now):
+def turn_started(node, commit, base_moved):
+    """When the PR got its turn: the latest of $BASE moving, its auto-merge going on, and its update from $BASE"""
+    # Pushes of its own don't count, or a PR that keeps pushing would keep its turn forever
+    times = [base_moved, node["autoMergeRequest"]["enabledAt"]]
+    if commit["parents"]["totalCount"] > 1:
+        times.append(commit["committedDate"])
+    return max(moirai.parse_time(t) for t in times if t)  # GitHub may leave enabledAt empty
+
+
+def queue_turn(nodes, pr, now, base_moved, turn_min):
     """The PR whose branch is updated next, or None while a PR ahead is being tested.
+
+    A PR that had its turn for turn_min minutes without merging no longer makes the others wait: its CI may hang,
+    or its agent keeps pushing. It can still merge.
 
     Another PR waits in the queue only with auto-merge on: one without it won't merge after its tests and would block
     everyone. Red and conflicting PRs wait for their own agents. This PR always counts; the caller reports its red or conflict.
@@ -53,7 +67,8 @@ def queue_turn(nodes, pr, now):
         if ci in ("FAILURE", "ERROR"):
             continue
         behind_by = ((n["headRef"] or {}).get("compare") or {}).get("aheadBy") or 0
-        testing = ci == "PENDING" or now - moirai.parse_time(commit["committedDate"]) < SETTLE
+        testing = (ci == "PENDING" or now - moirai.parse_time(commit["committedDate"]) < SETTLE) \
+            and now - turn_started(n, commit, base_moved) < turn_min * 60
         queue.append((n["number"], behind_by > 0, testing))
     if any(testing and not behind for _, behind, testing in queue):
         return None
@@ -63,20 +78,25 @@ def queue_turn(nodes, pr, now):
 QUEUE_QUERY = """
 query($owner: String!, $repo: String!, $base: String!) {
   repository(owner: $owner, name: $repo) {
+    ref(qualifiedName: $base) { target { ... on Commit { committedDate } } }
     pullRequests(states: OPEN, baseRefName: $base, first: 100) { nodes {
       number isDraft isCrossRepository mergeable
       autoMergeRequest { enabledAt }
       headRef { compare(headRef: $base) { aheadBy } }
-      commits(last: 1) { nodes { commit { committedDate statusCheckRollup { state } } } }
+      commits(last: 1) { nodes { commit {
+        committedDate parents(first: 1) { totalCount } statusCheckRollup { state }
+      } } }
     } }
   }
 }"""
 
 
 def open_prs(base):
+    """The open PRs into $BASE, and when $BASE last moved"""
     out = moirai.run("gh", "api", "graphql", "-F", "owner={owner}", "-F", "repo={repo}", "-f", f"base={base}",
                      "-f", f"query={QUEUE_QUERY}")
-    return json.loads(out)["data"]["repository"]["pullRequests"]["nodes"]
+    found = json.loads(out)["data"]["repository"]
+    return found["pullRequests"]["nodes"], found["ref"]["target"]["committedDate"]
 
 
 QUEUE_STATE_QUERY = """
@@ -145,8 +165,10 @@ def base_verdict(runs, contains, *, pr, base, wait_red, late):
     if green:
         return Exit(0, f"PR #{pr} is ready to try in {base} {green['head_sha'][:7]}")
     # A run still going may be the fix, or may decide whose red it is: wait for it
-    if not running and before != "running" and not wait_red:
+    if not running and before != "running":
         if before == "red" and (red or (not found and late)):
+            if wait_red:
+                return None
             return Exit(9, f"{base} is red ({before_run['head_sha'][:7]}, run {before_run['id']}) and already was before"
                            f" PR #{pr} merged; it isn't this PR's. To wait for the fix: wait.py {pr} --wait-red")
         if red:
@@ -166,8 +188,11 @@ class Waiter:
         self.every = int(moirai.setting("EVERY", "30"))
         self.end = time.time() + int(moirai.setting("WAIT_MIN", "90")) * 60
         self.grace_min = int(moirai.setting("GRACE_MIN", "5"))
+        self.turn_min = int(moirai.setting("TURN_MIN", "30"))
         self.handled_removal = None  # the queue's latest removal this wait has dealt with
         self.red_removal = None  # a removal while $BASE was red, queued again with --wait-red once it is fixed
+        # A contributor from a fork can't turn on auto-merge, update other PRs or merge
+        self.can_push = moirai.repo()["permissions"]["push"]
 
     def tick(self, why):
         if time.time() >= self.end:
@@ -196,6 +221,8 @@ class Waiter:
             if pull["draft"]:
                 print(f"PR #{pr} is a draft; marking it ready")
                 moirai.run("gh", "pr", "ready", str(pr))
+            if not self.can_push:
+                self.finish(Exit(6, f"PR #{pr} is ready; you can't write to this repo, so a maintainer merges it"))
             why = step(pull)
             if why:
                 self.tick(why)
@@ -208,7 +235,8 @@ class Waiter:
         # mergeable_state doesn't always say behind (it may say only blocked), so compare the commits
         if moirai.api(f"compare/{self.base}...{head}")["behind_by"] != 0:
             why = f"PR #{pr} is behind {self.base}; waiting for its turn"
-            turn = queue_turn(open_prs(self.base), pr, time.time())
+            nodes, base_moved = open_prs(self.base)
+            turn = queue_turn(nodes, pr, time.time(), base_moved, self.turn_min)
             if turn == pr:
                 print(f"PR #{pr} is behind {self.base}; updating and retesting")
                 # A conflict shows only in update-branch's result: mergeable_state stays at an old dirty for a while
@@ -225,6 +253,7 @@ class Waiter:
             red = first_red_check(checks)
             if red == "skipped":
                 return self.stop_skipped(pull)
+            self.stop_unapproved(checks, head)
             if red:
                 # Not behind, the PR contains $BASE's latest commit and its CI tests the same base as $BASE's CI;
                 # when $BASE is red too, the red may not be this PR's
@@ -262,6 +291,7 @@ class Waiter:
             return self.stop_skipped(pull)
         if red:
             return self.red_pr()
+        self.stop_unapproved(checks, head)
         # Queued only once green: the queue takes a PR whose check was skipped as passing and would merge it
         if not any(c["conclusion"] == "success" for c in checks):
             return f"PR #{pr}: waiting for {self.check} before queueing it"
@@ -310,10 +340,19 @@ class Waiter:
                             " fix it first"))
 
     def conflicts(self, head):
+        """Updates the branch; True when it conflicts. Any other failure ends the wait, because retrying won't help"""
         update = moirai.execute("gh", "api", "-X", "PUT", f"{moirai.REPO}pulls/{self.pr}/update-branch",
                                 "-f", f"expected_head_sha={head}", "--silent", quiet=True)
-        # GitHub gives the same error when the PR merges at that moment
-        return "merge conflict" in update.err and not moirai.api(f"pulls/{self.pr}")["merged"]
+        # GitHub gives an error when the PR merges at that moment too
+        if update.ok or moirai.api(f"pulls/{self.pr}")["merged"]:
+            return False
+        if "merge conflict" in update.err:
+            return True
+        hint = ""
+        if "permission to update head repository" in update.err:
+            hint = (f". The PR comes from a fork that doesn't allow edits by maintainers: ask its author to turn on"
+                    f" Allow edits by maintainers, or to merge {self.base} into the branch and push")
+        self.finish(Exit(8, f"PR #{self.pr}: updating its branch failed: {update.err.strip()}{hint}"))
 
     def stop_skipped(self, pull):
         """Ends the wait for a PR whose check was skipped; None when it merged anyway, to go on as for a merged PR"""
@@ -324,6 +363,16 @@ class Waiter:
             if moirai.api(f"pulls/{self.pr}")["merged"]:
                 return None
         self.finish(Exit(2, f"PR #{self.pr}: {self.skipped_check()}"))
+
+    def stop_unapproved(self, checks, head):
+        """Ends the wait when CI hasn't run because its run waits for a person to approve it"""
+        # GitHub holds CI for a first-time contributor's PR from a fork; without this the wait only times out
+        if any(c["conclusion"] for c in checks):
+            return
+        held = moirai.api(f"actions/runs?head_sha={head}&status=action_required")["workflow_runs"]
+        if held:
+            self.finish(Exit(7, f"PR #{self.pr}: CI waits for a person to approve run {held[0]['id']}"
+                                f" ({held[0]['html_url']}); read the PR's changes before approving, then wait again"))
 
     def red_pr(self):
         """Ends the wait for a red PR, unless $BASE may be red too; then returns why the wait goes on"""
@@ -356,16 +405,30 @@ class Waiter:
         updates = sum(len(c["parents"]) > 1 for c in commits)
         print(f"PR #{self.pr} merged {took}m after it was ready; updates from {self.base}: {updates}")
 
+    def fix_is_open(self):
+        pulls = moirai.api(f"pulls?state=open&base={self.base}&per_page=100")
+        return any(moirai.is_fix(pull, self.base) for pull in pulls)
+
     def until_base_judged(self, merge_commit):
         grace_end = time.time() + self.grace_min * 60
 
         def contains(sha):
             return moirai.api(f"compare/{merge_commit}...{sha}")["status"] in ("ahead", "identical")
 
+        unclaimed_since = None
         while True:
             runs = moirai.base_runs(self.base, self.workflow, 10)
             verdict = base_verdict(runs, contains, pr=self.pr, base=self.base, wait_red=self.wait_red,
                                    late=time.time() >= grace_end)
+            if verdict and verdict.code == 3 and self.wait_red:
+                # This PR turned $BASE red. Wait only while somebody is on the fix, or nobody would ever start one.
+                # A fix that just merged is no longer open and its CI takes a moment to show up, hence the grace period.
+                if self.fix_is_open():
+                    unclaimed_since = None
+                else:
+                    unclaimed_since = unclaimed_since or time.time()
+                if unclaimed_since is None or time.time() < unclaimed_since + self.grace_min * 60:
+                    verdict = None
             if verdict:
                 self.finish(verdict)
             self.tick(f"PR #{self.pr} is merged; waiting for {self.base} CI")

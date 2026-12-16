@@ -6,6 +6,8 @@ import sys
 from datetime import datetime, timezone
 from typing import NamedTuple
 
+VERSION = "0.1.0"
+
 REPO = "repos/{owner}/{repo}/"  # gh fills in the placeholders from the current repo
 
 RED = ("failure", "timed_out", "startup_failure")
@@ -26,15 +28,20 @@ class Result(NamedTuple):
         return self.code == 0
 
 
-def _spawn(args, stdin, capture_stderr):
-    r = subprocess.run(args, input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE if capture_stderr else None)
+def _spawn(args, stdin, capture_stderr, timeout=None):
+    r = subprocess.run(args, input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE if capture_stderr else None,
+                       timeout=timeout)
     return r.returncode, r.stdout, r.stderr or b""
 
 
-def execute(*args, stdin=None, quiet=False):
-    """Runs a command without stopping on failure. quiet keeps its stderr in the result instead of showing it."""
-    # Decoded by hand: text mode would use the Windows code page and turn \r\n into \n
-    code, out, err = _spawn(list(args), None if stdin is None else stdin.encode("utf-8"), quiet)
+def execute(*args, stdin=None, quiet=False, timeout=None):
+    """Runs a command without stopping on failure. quiet keeps its stderr in the result instead of showing it.
+    A command still running after timeout seconds is stopped and counts as failed."""
+    try:
+        # Decoded by hand: text mode would use the Windows code page and turn \r\n into \n
+        code, out, err = _spawn(list(args), None if stdin is None else stdin.encode("utf-8"), quiet, timeout)
+    except subprocess.TimeoutExpired:
+        return Result(-1, "", f"timed out after {timeout}s")
     return Result(code, out.decode("utf-8"), err.decode("utf-8", "replace"))
 
 
@@ -50,6 +57,11 @@ def api(path, *args, stdin=None):
     """Calls the GitHub REST API for the current repo and returns the parsed JSON, or None for an empty reply"""
     out = run("gh", "api", REPO + path, *args, stdin=stdin)
     return json.loads(out) if out.strip() else None
+
+
+def repo():
+    """The current repo as the REST API describes it, with the caller's permissions"""
+    return json.loads(run("gh", "api", REPO.rstrip("/")))
 
 
 def setting(name, default):
@@ -84,6 +96,13 @@ def body_line(body, key):
         if line.startswith(f"{key}: "):
             return line[len(key) + 2:].removesuffix("\r")
     return None
+
+
+def is_fix(pull, base):
+    """Whether an open PR claims the fix for a red integration branch"""
+    # rules.md has a fix for a red $BASE scoped "$BASE red at ..."; a stalled fix still counts, as someone claimed it.
+    # Only the Scope line counts: titles and statuses may mention the same words.
+    return any(line.startswith(f"Scope: {base} red at ") for line in (pull["body"] or "").split("\n"))
 
 
 def setup_output():

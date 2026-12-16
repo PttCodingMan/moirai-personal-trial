@@ -8,6 +8,7 @@ import json
 import os
 import re
 import runpy
+import subprocess
 import sys
 from pathlib import Path
 
@@ -18,7 +19,7 @@ class Fail(Exception):
     """gh exiting with 1 and this message on stderr"""
 
 
-def fake_gh(a, stdin):
+def fake_gh(a, stdin, timeout=None):
     state_file = FAKE / "state.json"
     S = json.loads(state_file.read_text("utf-8"))
 
@@ -60,8 +61,17 @@ def fake_gh(a, stdin):
             save()
         return {"data": {"repository": {"pullRequest": out}}}
     if a[1] == "graphql":
-        return {"data": {"repository": {"pullRequests": {"nodes": S.get("queue", [])}}}}
+        return {"data": {"repository": {"ref": {"target": {"committedDate": S.get("beta_moved", "2026-12-15T06:00:00Z")}},
+                                        "pullRequests": {"nodes": S.get("queue", [])}}}}
 
+    if "repos/moirai-flow/Moirai/releases/latest" in a:
+        log("GET moirai release")
+        # A reply slower than the caller's timeout never arrives; without a timeout it does, however late
+        if S.get("release_delay_s", 0) > (timeout or float("inf")):
+            raise subprocess.TimeoutExpired(a, timeout)
+        if "release" not in S:
+            raise Fail("gh: Not Found (HTTP 404)")
+        return S["release"]
     path = next(x for x in a[1:] if x.startswith("repos/")).replace("repos/{owner}/{repo}", "")
     method = opt("-X") or "GET"
     body = stdin if "--input" in a else ""
@@ -70,6 +80,8 @@ def fake_gh(a, stdin):
         if "update-branch" in path:
             if S.get("update_conflict"):
                 raise Fail("gh: merge conflict between base and head (HTTP 422)")
+            if S.get("update_error"):
+                raise Fail(S["update_error"])
             S["behind"] = 0
             S["checks"] = []  # a new head with no results yet
         out = json.loads(body) if body else {"allow_auto_merge": True, "delete_branch_on_merge": True}
@@ -90,10 +102,15 @@ def fake_gh(a, stdin):
         out = {"total_count": 0}
     elif "/check-runs" in path:
         out = {"total_count": len(S.get("checks", [])), "check_runs": [{"conclusion": c} for c in S.get("checks", [])]}
-    elif path == "/rulesets":
+    elif path.startswith("/rulesets?"):
         out = [{"id": i, "name": n} for i, n in enumerate(S.get("rulesets", []), 1)]
+    elif m := re.fullmatch(r"/rulesets/(\d+)", path):
+        # covers: the branch of each ruleset whose name doesn't tell it
+        name = S["rulesets"][int(m[1]) - 1]
+        out = {"name": name, "conditions": {"ref_name": {"include": [f"refs/heads/{S['covers'][name]}"]}}}
     elif path == "":
-        out = {"owner": {"type": S.get("owner_type", "Organization")}}
+        out = {"full_name": S.get("full_name", "o/r"), "owner": {"type": S.get("owner_type", "Organization")},
+               "permissions": {"push": S.get("can_push", True)}}
     elif path.startswith("/pulls?"):
         out = S["pulls"]
     elif path.startswith("/issues?"):
@@ -113,6 +130,8 @@ def fake_gh(a, stdin):
         out = {"behind_by": S.get("behind", 0)}
     elif path.startswith("/compare/"):
         out = {"status": "ahead" if path.endswith("new") else "behind"}
+    elif path.startswith("/actions/runs?head_sha="):
+        out = {"workflow_runs": S.get("approval_runs", [])}
     elif "/runs?" in path and "event=merge_group" in path:
         out = {"workflow_runs": S.get("group_runs", [])}
     elif "/runs?" in path:
@@ -135,11 +154,11 @@ def main():
 
     spawn = moirai._spawn
 
-    def spawn_with_fake_gh(args, stdin, capture_stderr):
+    def spawn_with_fake_gh(args, stdin, capture_stderr, timeout=None):
         if args[0] != "gh":
-            return spawn(args, stdin, capture_stderr)
+            return spawn(args, stdin, capture_stderr, timeout)
         try:
-            out = fake_gh(args[1:], stdin.decode("utf-8") if stdin else "")
+            out = fake_gh(args[1:], stdin.decode("utf-8") if stdin else "", timeout)
         except (Fail, KeyError) as e:
             if not capture_stderr:
                 sys.stderr.write(f"{e}\n")

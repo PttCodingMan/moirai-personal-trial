@@ -4,6 +4,7 @@ import unittest
 from support import ScriptTest, load, pull, run
 
 start = load("start")
+VERSION = load("moirai").VERSION
 
 GREEN = run("success", "g0000001", 10, hours=3)
 RED = run("failure", "r0000002", 52, hours=0.5)
@@ -38,6 +39,20 @@ class BaseStatusTest(unittest.TestCase):
 
     def test_the_last_green_commit_is_kept_while_red(self):
         self.assertEqual(base_status(RED, GREEN).green, "g0000001")
+
+
+class NewerReleaseTest(unittest.TestCase):
+    def test_a_higher_version_is_newer(self):
+        self.assertTrue(start.is_newer("v0.10.0", "0.9.1"))
+
+    def test_the_same_version_is_not_newer(self):
+        self.assertFalse(start.is_newer("v1.2.3", "1.2.3"))
+
+    def test_a_lower_version_is_not_newer(self):
+        self.assertFalse(start.is_newer("v1.2.2", "1.2.3"))
+
+    def test_a_tag_that_isnt_a_version_is_not_newer(self):
+        self.assertFalse(start.is_newer("nightly", "1.2.3"))
 
 
 class OpenPrTest(unittest.TestCase):
@@ -93,6 +108,37 @@ class ListTest(ScriptTest):
         self.assertExit(r, 0, "2 in progress")
         self.assertIn("[external] #9", r.out)
 
+    def test_tells_when_a_newer_moirai_is_released(self):
+        self.state(pulls=[], runs=[], release={"tag_name": "v99.0.0", "html_url": "https://example.com/v99"})
+        self.assertExit(self.script("start"), 0, f"Moirai: {VERSION} -> 99.0.0 available, see https://example.com/v99")
+
+    def test_says_nothing_when_moirai_is_up_to_date(self):
+        self.state(pulls=[], runs=[], release={"tag_name": f"v{VERSION}", "html_url": "https://example.com/same"})
+        r = self.script("start")
+        self.assertExit(r, 0)
+        self.assertNotIn("Moirai:", r.out)
+
+    def test_says_nothing_when_the_latest_release_cant_be_read(self):
+        self.state(pulls=[], runs=[])
+        r = self.script("start")
+        self.assertExit(r, 0)
+        self.assertNotIn("Moirai:", r.out)
+        self.assertNotIn("Not Found", r.out)
+
+    def test_says_nothing_when_the_release_check_times_out(self):
+        self.state(pulls=[], runs=[], release={"tag_name": "v99.0.0", "html_url": "https://example.com/v99"},
+                   release_delay_s=60)
+        r = self.script("start")
+        self.assertExit(r, 0)
+        self.assertNotIn("Moirai:", r.out)
+
+    def test_checks_for_a_release_only_without_arguments(self):
+        self.make_repo()
+        self.state(pulls=[], runs=[GREEN], release={"tag_name": "v99.0.0", "html_url": "https://example.com/v99"})
+        r = self.script("start", "feat/q", "q", "q")
+        self.assertExit(r, 0, "Worktree: ")
+        self.assertNotIn("Moirai:", r.out)
+
     def test_prints_non_ascii_titles_scopes_and_statuses(self):
         self.state(pulls=[pull(7, "搜尋", body="Scope: 搜尋頁\r\nStatus: 寫測試中", hours=1)], runs=[])
         self.assertExit(self.script("start"), 0, "[in progress] #7 搜尋 | 搜尋頁 | 寫測試中 | ")
@@ -139,6 +185,23 @@ class OpenTest(ScriptTest):
         self.state(pulls=[], runs=[RED])
         self.assertExit(self.script("start", "feat/n", "n", "n"), 0, "no green run found; branching from tip")
         self.assertEqual(self.git("rev-parse", "HEAD~1", cwd=self.worktree("feat-n")), self.tip)
+
+    def test_from_a_fork_branches_from_the_upstream_beta_and_opens_the_pr_there(self):
+        upstream, fork = self.dir / "o" / "r.git", self.dir / "f" / "r.git"
+        self.git("clone", "-q", "--bare", str(self.dir / "o.git"), str(fork), cwd=self.dir)
+        self.git("init", "-q", "--bare", "-b", "main", str(upstream), cwd=self.dir)
+        # Forward slashes even on Windows, as in the GitHub URLs the remotes have for real
+        self.git("remote", "set-url", "origin", fork.as_posix())
+        self.git("remote", "add", "upstream", upstream.as_posix())
+        # The fork's beta stays where it was forked; upstream's has moved on
+        self.git("commit", "-q", "--allow-empty", "-m", "C")
+        self.git("push", "-q", "upstream", "beta")
+        upstream_tip = self.git("rev-parse", "HEAD")
+        self.state(full_name="o/r", pulls=[], runs=[GREEN])
+        self.assertExit(self.script("start", "feat/x", "x", "x"), 0, "Worktree: ")
+        self.assertEqual(self.git("rev-parse", "HEAD~1", cwd=self.worktree("feat-x")), upstream_tip)
+        self.assertIn("feat/x", self.git("ls-remote", "--heads", "origin", "feat/x"))
+        self.assertLogged("pr create --draft --base beta --head f:feat/x")
 
     def test_needs_a_title_and_scope(self):
         self.state(pulls=[], runs=[GREEN])
