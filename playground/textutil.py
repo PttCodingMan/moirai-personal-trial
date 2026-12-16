@@ -34,3 +34,7 @@ def mumble(text):
 
 def title_case(text):
     return " ".join(word.capitalize() for word in text.split())
+
+
+def snake_case(text):
+    return "_".join(re.findall(r"[a-z0-9]+", text.lower()))
