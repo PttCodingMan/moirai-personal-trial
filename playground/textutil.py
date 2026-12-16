@@ -18,3 +18,11 @@ def truncate(text, n):
     if n <= 0:
         return ""
     return text[: n - 1] + ELLIPSIS
+
+
+def shout(text):
+    return text.upper() + "!"
+
+
+def whisper(text):
+    return text.lower() + "..."
