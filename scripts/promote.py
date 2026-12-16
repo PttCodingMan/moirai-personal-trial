@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""promote.py <verified commit>: lists what this version of $BASE brings and, after a y, puts it into $PROD.
+An agent runs it only as rules.md says under Promote: it shows the person the list and gets a yes first.
+"""
+import json
+import sys
+
+sys.dont_write_bytecode = True  # keeps __pycache__ out of the scripts/ folder in the user's repo
+import moirai
+
+
+def is_ancestor(commit, of):
+    return moirai.execute("git", "merge-base", "--is-ancestor", commit, of, quiet=True).ok
+
+
+# An agent's PR runs the CI files and tests the PR itself brings, so it can turn itself green by changing them.
+# Nobody reviewed that PR, so the person promoting has to see it.
+RISK_PATHS = ".github/ scripts/"
+# Where the common languages and test runners keep tests
+TEST_FILES = [f":(glob)**/{name}" for name in (
+    "test/**", "tests/**", "__tests__/**", "test_*", "*_test.*", "*.test.*", "*.spec.*", "*Test.*", "*Tests.*")]
+
+
+def changed_files(commit, paths):
+    """The files the commit changed under these pathspecs, each with the number of lines it removed"""
+    # Without rename detection a moved test shows as removed, which is right: CI may not run it in its new place.
+    # The root commit has no parent to compare with.
+    out = moirai.execute("git", "diff", "--numstat", "--no-renames", f"{commit}^", commit, "--", *paths, quiet=True).out
+    files = [line.split("\t", 2) for line in out.splitlines()]
+    return {path: 0 if removed == "-" else int(removed) for _, removed, path in files}
+
+
+def risks(commit, risk_paths):
+    """What to read first in this commit: files under the risky paths, and tests that lost lines"""
+    found = {path: path for path in changed_files(commit, risk_paths)}
+    # Every feature adds tests, so only removed lines stand out
+    for path, removed in changed_files(commit, TEST_FILES).items():
+        if removed:
+            found[path] = f"{path} (test lines removed: {removed})"
+    return [found[path] for path in sorted(found)]
+
+
+def main(args):
+    if not args or not args[0]:
+        sys.exit("verified commit required")
+    base, prod = moirai.setting("BASE", "beta"), moirai.setting("PROD", "main")
+    moirai.run("git", "fetch", "-q", "origin", prod, base)
+    sha = moirai.run("git", "rev-parse", "--verify", f"{args[0]}^{{commit}}").strip()
+    if not is_ancestor(sha, f"origin/{base}"):
+        print(f"{sha} is not on {base}")
+        return 1
+    if is_ancestor(sha, f"origin/{prod}"):
+        print(f"This version is already in {prod}")
+        return 0
+
+    # Only merges of $BASE belong on $PROD; anything else got there around $BASE, and nobody tried it with this version
+    if missing := moirai.run("git", "log", "--no-merges", "--format=%h %s", f"{sha}..origin/{prod}").splitlines():
+        print(f"Already in {prod} but not in this version, so never tried together with it:")
+        for summary in missing:
+            print(f"  {summary}")
+
+    print(f"Changes going into {prod}:")
+    risk_paths = moirai.setting("RISK_PATHS", RISK_PATHS).split()
+    for line in moirai.run("git", "log", "--first-parent", "--format=%H %h %s", f"origin/{prod}..{sha}").splitlines():
+        commit, summary = line.split(" ", 1)
+        hits = risks(commit, risk_paths)
+        print(f"  {summary}  [risk]" if hits else f"  {summary}")
+        for hit in hits:
+            print(f"      {hit}")
+    sys.stderr.write("Promote? (y/N) ")
+    sys.stderr.flush()
+    if sys.stdin.readline().strip() != "y":
+        print("Not promoted")
+        return 1
+
+    branch = f"promote/{sha[:7]}"
+    moirai.run("git", "push", "-q", "origin", f"{sha}:refs/heads/{branch}")
+    if not json.loads(moirai.run("gh", "pr", "list", "--head", branch, "--base", prod, "--state", "open", "--json", "number")):
+        print(moirai.run("gh", "pr", "create", "--base", prod, "--head", branch, "--title", f"Promote {base} {sha[:7]} to {prod}",
+                         "--body", f"Verified on {base} at {sha}."), end="")
+    # Tested on $BASE already, the PR can often merge the moment it opens, and then GitHub refuses auto-merge: merge it directly.
+    # A direct merge goes through the ruleset too and skips no check.
+    if moirai.execute("gh", "pr", "merge", branch, "--auto", "--merge", "--match-head-commit", sha, quiet=True).ok:
+        print(f"Will merge into {prod} once CI passes")
+    else:
+        moirai.run("gh", "pr", "merge", branch, "--merge", "--match-head-commit", sha)
+        print(f"Merged into {prod}")
+    return 0
+
+
+if __name__ == "__main__":
+    moirai.launch(main)
