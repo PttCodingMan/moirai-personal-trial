@@ -34,3 +34,7 @@ def mumble(text):
 
 def title_case(text):
     return " ".join(word.capitalize() for word in text.split())
+
+
+def reverse_words(text):
+    return " ".join(reversed(text.split()))
