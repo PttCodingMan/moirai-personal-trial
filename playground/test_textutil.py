@@ -66,5 +66,10 @@ class WhisperTest(unittest.TestCase):
         self.assertEqual(whisper("Hi"), "hi...")
 
 
+class RedTest(unittest.TestCase):
+    def test_fails_on_purpose(self):
+        self.assertEqual(1, 2)
+
+
 if __name__ == "__main__":
     unittest.main()
