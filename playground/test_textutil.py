@@ -63,5 +63,11 @@ class WhisperTest(unittest.TestCase):
         self.assertEqual(whisper("Hi"), "hi...")
 
 
+class MumbleTest(unittest.TestCase):
+    def test_lower_cases_and_drops_spaces(self):
+        from textutil import mumble
+        self.assertEqual(mumble("Hi There"), "hithere")
+
+
 if __name__ == "__main__":
     unittest.main()

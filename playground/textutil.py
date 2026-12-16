@@ -26,3 +26,7 @@ def shout(text):
 
 def whisper(text):
     return text.lower() + "..."
+
+
+def mumble(text):
+    return text.lower().replace(" ", "")
