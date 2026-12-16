@@ -28,3 +28,7 @@ def clamp(x, lo, hi):
     if lo > hi:
         raise ValueError("clamp lower bound is greater than upper bound")
     return max(lo, min(x, hi))
+
+
+def sign(x):
+    return (x > 0) - (x < 0)
