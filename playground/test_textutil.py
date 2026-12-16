@@ -57,6 +57,11 @@ class ShoutTest(unittest.TestCase):
     def test_upper_cases_and_adds_an_exclamation_mark(self):
         self.assertEqual(shout("hi"), "HI!")
 
+class WhisperTest(unittest.TestCase):
+    def test_lower_cases_and_trails_off(self):
+        from textutil import whisper
+        self.assertEqual(whisper("Hi"), "hi...")
+
 
 if __name__ == "__main__":
     unittest.main()
