@@ -20,3 +20,7 @@ def truncate(text, n):
 
 def capitalize_words(text):
     return re.sub(r"\S+", lambda m: m.group()[0].upper() + m.group()[1:].lower(), text)
+
+
+def reverse_words(text):
+    return " ".join(reversed(text.split()))
