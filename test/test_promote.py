@@ -124,6 +124,28 @@ class RiskPathsTest(ScriptTest):
                 self.commit(path, "1\n")
                 self.assertIn(f"      {path} (test lines removed: 2)", self.listed())
 
+    def test_leaves_a_test_with_changed_lines_unmarked(self):
+        self.commit("test/a.py", "from m import a, b\n\nassertEqual(a(1, 2), 3)\n")
+        self.commit("test/a.py", "from m import a, b, c\n\nassertEqual(a(1, 2), 4)\n")
+        self.assertFalse(any("test/a.py" in line for line in self.listed() if line.startswith("      ")))
+
+    def test_counts_only_removed_lines_that_no_added_line_resembles(self):
+        self.commit("test/a.py", "".join(f"assertEqual(f({n}), {n})\n" for n in range(1, 6)))
+        self.commit("test/a.py", "assertEqual(f(1), 0)\n")
+        self.assertIn("      test/a.py (test lines removed: 4)", self.listed())
+
+    def test_marks_tests_with_non_ascii_names(self):
+        self.commit("test/測試.py", "1\n2\n")
+        self.commit("test/測試.py", "1\n")
+        self.assertIn("      test/測試.py (test lines removed: 1)", self.listed())
+
+    def test_marks_a_test_moved_to_another_file(self):
+        self.commit("test/a.py", "assertEqual(f(1), 1)\nassertEqual(f(2), 2)\n")
+        self.git("mv", "test/a.py", "test/b.py")
+        self.git("commit", "-q", "-m", "move a test")
+        self.git("push", "-q", "origin", "beta")
+        self.assertIn("      test/a.py (test lines removed: 2)", self.listed())
+
     def test_marks_removed_tests_whatever_the_risky_paths(self):
         self.commit("test/a.py", "1\n2\n")
         self.git("rm", "-q", "test/a.py")
@@ -138,6 +160,42 @@ class RiskPathsTest(ScriptTest):
 
     def test_lists_file_names_with_spaces_whole(self):
         self.assertIn("      bin/my file", self.listed("bin/"))
+
+
+class PrTitlesTest(ScriptTest):
+    def setUp(self):
+        super().setUp()
+        self.make_repo()
+
+    def commit(self, message, path=None):
+        if path:
+            (self.cwd / path).parent.mkdir(parents=True, exist_ok=True)
+            (self.cwd / path).write_text("x")
+            self.git("add", path)
+        self.git("commit", "-q", "--allow-empty", "-m", message)
+        self.git("push", "-q", "origin", "beta")
+
+    def listed(self):
+        return self.script("promote", self.git("rev-parse", "HEAD"), stdin="n\n").out.splitlines()
+
+    def test_lists_a_merged_pr_by_its_title(self):
+        self.commit("Merge pull request #7 from o/feat-search", "scripts/s")
+        self.state(titles={"7": "Redo search"})
+        line = next(line for line in self.listed() if "#7" in line)
+        self.assertRegex(line, r"^  [0-9a-f]{7} #7 Redo search  \[risk\]$")
+
+    def test_keeps_other_subjects_as_they_are(self):
+        self.commit("Redo search (#8)")
+        self.state(titles={"8": "Redo search"})
+        self.assertRegex("\n".join(self.listed()), r"(?m)^  [0-9a-f]{7} Redo search \(#8\)$")
+        self.assertNotLogged("/pulls/8")
+
+    def test_keeps_the_subject_when_the_title_cant_be_read(self):
+        self.commit("Merge pull request #7 from o/feat-search")
+        self.state()
+        result = self.script("promote", self.git("rev-parse", "HEAD"), stdin="n\n")
+        self.assertExit(result, 1, "Not promoted")
+        self.assertRegex(result.out, r"(?m)^  [0-9a-f]{7} Merge pull request #7 from o/feat-search$")
 
 
 if __name__ == "__main__":
