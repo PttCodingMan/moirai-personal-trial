@@ -72,5 +72,11 @@ class MumbleTest(unittest.TestCase):
         self.assertEqual(mumble("Hi There"), "hithere")
 
 
+class TitleCaseTest(unittest.TestCase):
+    def test_capitalizes_each_word(self):
+        from textutil import title_case
+        self.assertEqual(title_case("hello big world"), "Hello Big World")
+
+
 if __name__ == "__main__":
     unittest.main()

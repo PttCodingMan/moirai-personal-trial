@@ -30,3 +30,7 @@ def whisper(text):
 
 def mumble(text):
     return text.lower().replace(" ", "")
+
+
+def title_case(text):
+    return " ".join(word.capitalize() for word in text.split())
