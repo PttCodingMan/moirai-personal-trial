@@ -66,3 +66,9 @@ class ClampTest(unittest.TestCase):
 
     def test_user_walkthrough_clamps_a_list_of_readings(self):
         self.assertEqual([clamp(v, 0, 100) for v in [-5, 50, 120]], [0, 50, 100])
+
+
+class SignTest(unittest.TestCase):
+    def test_sign_of_negative_zero_and_positive(self):
+        from mathutil import sign
+        self.assertEqual([sign(-3), sign(0), sign(2.5)], [-1, 0, 1])
