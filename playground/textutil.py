@@ -38,3 +38,7 @@ def title_case(text):
 
 def reverse_words(text):
     return " ".join(reversed(text.split()))
+
+
+def snake_case(text):
+    return "_".join(re.findall(r"[a-z0-9]+", text.lower()))
