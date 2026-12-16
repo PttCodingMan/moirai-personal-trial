@@ -44,8 +44,8 @@ jobs:
     steps:
       - if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped')
         run: exit 1
-      # A PR into rc must be a version of beta, and a PR into main a version of rc
-      - if: github.event_name == 'pull_request' && (github.base_ref == 'rc' || github.base_ref == 'main')
+      # A PR into rc must be a version of beta or a hotfix, and a PR into main a version of rc
+      - if: github.event_name == 'pull_request' && (github.base_ref == 'rc' && !startsWith(github.head_ref, 'hotfix/') || github.base_ref == 'main')
         run: |
           from=$([ "$GITHUB_BASE_REF" = rc ] && echo beta || echo rc)
           extra=$(gh api "repos/$GITHUB_REPOSITORY/compare/$from...$HEAD" --jq .ahead_by)
