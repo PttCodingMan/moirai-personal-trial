@@ -21,7 +21,7 @@ def truncate(text, n):
 
 
 def shout(text):
-    return text.upper() + "!"
+    return text.upper().rstrip("!") + "!"
 
 
 def whisper(text):
